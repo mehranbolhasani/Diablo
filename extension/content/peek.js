@@ -138,6 +138,90 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Reader sanitizer
+  // ---------------------------------------------------------------------------
+
+  // Readability does not sanitize its output, and the reader view lives in the
+  // host page's document. Rebuild the article from this allowlist so markup from
+  // the previewed site can never run script or load frames in the host page.
+  const READER_ALLOWED_TAGS = new Set([
+    'a', 'abbr', 'article', 'aside', 'b', 'blockquote', 'br', 'caption', 'cite', 'code',
+    'dd', 'del', 'details', 'div', 'dl', 'dt', 'em', 'figcaption', 'figure', 'footer',
+    'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'i', 'img', 'ins', 'kbd', 'li',
+    'main', 'mark', 'ol', 'p', 'picture', 'pre', 'q', 's', 'samp', 'section', 'small',
+    'span', 'strong', 'sub', 'summary', 'sup', 'table', 'tbody', 'td', 'tfoot', 'th',
+    'thead', 'time', 'tr', 'u', 'ul', 'var', 'wbr',
+  ]);
+  const READER_DROPPED_TAGS = new Set([
+    'applet', 'audio', 'base', 'button', 'canvas', 'embed', 'form', 'iframe', 'input',
+    'link', 'math', 'meta', 'noscript', 'object', 'script', 'select', 'style', 'svg',
+    'template', 'textarea', 'title', 'video',
+  ]);
+  const READER_ALLOWED_ATTRS = {
+    a: ['title'],
+    img: ['alt', 'title', 'width', 'height'],
+    ol: ['start', 'reversed'],
+    td: ['colspan', 'rowspan'],
+    th: ['colspan', 'rowspan', 'scope'],
+  };
+
+  function resolveReaderUrl(value, baseUrl) {
+    if (!value) return null;
+    try {
+      const parsed = new URL(value, baseUrl);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function sanitizeArticle(html, baseUrl) {
+    // DOMParser documents are inert: nothing loads or runs while we read them.
+    const source = new DOMParser().parseFromString(html, 'text/html');
+
+    function copyChildren(from, to) {
+      for (const node of from.childNodes) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          to.appendChild(document.createTextNode(node.data));
+          continue;
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        const tag = node.localName;
+        if (READER_DROPPED_TAGS.has(tag)) continue;
+        if (!READER_ALLOWED_TAGS.has(tag)) {
+          // Unknown wrapper: keep its text, drop the element itself.
+          copyChildren(node, to);
+          continue;
+        }
+        const el = document.createElement(tag);
+        for (const name of READER_ALLOWED_ATTRS[tag] || []) {
+          if (node.hasAttribute(name)) el.setAttribute(name, node.getAttribute(name));
+        }
+        if (tag === 'a') {
+          const href = resolveReaderUrl(node.getAttribute('href'), baseUrl);
+          if (href) {
+            el.href = href;
+            el.rel = 'noopener noreferrer';
+          }
+        }
+        if (tag === 'img') {
+          const src = resolveReaderUrl(node.getAttribute('src'), baseUrl);
+          if (!src) continue;
+          el.referrerPolicy = 'no-referrer';
+          el.loading = 'lazy';
+          el.src = src;
+        }
+        copyChildren(node, el);
+        to.appendChild(el);
+      }
+    }
+
+    const fragment = document.createDocumentFragment();
+    copyChildren(source.body, fragment);
+    return fragment;
+  }
+
+  // ---------------------------------------------------------------------------
   // CSS, settings & lifecycle helpers
   // ---------------------------------------------------------------------------
 
@@ -857,7 +941,7 @@
 
       const bodyEl = document.createElement('div');
       bodyEl.className = 'diablo-reader-body';
-      bodyEl.innerHTML = article.content;
+      bodyEl.appendChild(sanitizeArticle(article.content, response.finalUrl));
 
       readerContent.append(titleEl, bylineEl, bodyEl);
     }
@@ -915,6 +999,10 @@
   // ---------------------------------------------------------------------------
 
   function tryOpenPeek(e, fromMouseDown) {
+    // Only real user input may open a peek; pages can dispatch fake clicks.
+    if (!e.isTrusted) return;
+    // Leave the browser's own Shift+Click alone when Diablo is off or excluded.
+    if (!cachedSettings.peekEnabled || isExcluded()) return;
     if (!e.shiftKey || (typeof e.button === 'number' && e.button !== 0)) return;
     const a = findAnchor(e);
     if (!a) return;
@@ -930,8 +1018,6 @@
       suppressNextClick = true;
       suppressedClickUrl = previewUrl;
     }
-    if (!cachedSettings.peekEnabled) return;
-    if (isExcluded()) return;
     showPeekPanel(previewUrl, cachedSettings.peekSizePreset, cachedSettings.aggressiveXUnshortenEnabled);
   }
 
